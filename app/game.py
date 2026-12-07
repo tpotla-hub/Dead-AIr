@@ -10,6 +10,7 @@ and the call ends.
 
 from __future__ import annotations
 
+import random
 import re
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -22,28 +23,72 @@ MAX_CASE_TURNS = 10  # hard cap: Sam hands it over by this caller turn
 
 VICTIMS: dict[str, str] = {"martha": "Martha Greene", "dylan": "Dylan Price", "carla": "Carla Ruiz"}
 
-# Read by the server (in Sam's voice) when Sam asks to describe a victim, so the clue is always fair and short.
-# Built from docs/STORY.md; decoys trimmed to the diner and the sister to keep Act 1 within 2-3 minutes.
-VICTIM_LINES: dict[str, tuple[str, str]] = {  # (who, their evening)
-    "martha": ("Martha Greene, sixty eight, retired teacher, the first one, thirteen days ago.",
-               "Meatloaf at Rosie's Diner at six, called her sister at eight, then from about eight thirty she sat "
-               "on the porch with her kitchen radio on. Dead at midnight."),
-    "dylan": ("Dylan Price, twenty four, delivery driver, four days after Martha.",
-              "Burger at Rosie's, last delivery at eight fifteen, then half an hour alone in his truck with the "
-              "radio on. Dead at midnight."),
-    "carla": ("Carla Ruiz, forty one, ER nurse, last night.",
-              "Her night off: cooked at home, and around eight thirty a bath with the little radio on the shelf. "
-              "At eight fifty two she texted a friend, quote, this song is so weird. Dead at midnight."),
+# Fixed lines the server speaks in Sam's voice (server-owned, so the story is always told right).
+# Written to sound like a tired, friendly cop talking, not a narrator. Each has variants, picked at random.
+
+GREETINGS: tuple[str, ...] = (  # beat 1, spoken by Twilio as the welcome greeting: no case details yet
+    "Hey, you must be the new detective. Sam Keller, Harlow Creek Homicide. Welcome aboard. "
+    "Sorry it's not a quieter first day. What's your name?",
+    "There you are. Sam Keller, Homicide. You're my new partner, right? Welcome to Harlow Creek PD. "
+    "What do I call you?",
+    "Hey, the new detective? Sam Keller. Welcome to Homicide, such as it is. Fair warning, it's not gonna "
+    "be a slow first day. What's your name?",
+    "Sam Keller, Harlow Creek Homicide. You're the new one, huh? Honestly, glad you're here. What's your name?",
+)
+
+# Victim lines: (who, when, their evening). Built from docs/STORY.md; decoys trimmed to the diner and the sister.
+# Each evening keeps the radio and its place (porch / truck / bath, shelf) in one sentence: see _TOLD_PATTERNS.
+# The server skips the who or when part if Sam's own lead-in already said it.
+VICTIM_LINES: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "martha": (
+        ("Martha Greene, sixty eight, retired teacher.", "She was the first, thirteen days ago.",
+         "Meatloaf at Rosie's Diner around six, called her sister at eight, and from about eight thirty she's "
+         "out on the porch with her kitchen radio on. Dead at midnight."),
+        ("First one's Martha Greene. Sixty eight, retired teacher.", "Thirteen days ago.",
+         "She has meatloaf at Rosie's Diner at six, calls her sister at eight, then sits on the porch from about "
+         "eight thirty with her kitchen radio playing. Midnight, she's gone."),
+    ),
+    "dylan": (
+        ("Dylan Price, twenty four, delivery driver.", "Four days after Martha.",
+         "Grabs a burger at Rosie's, finishes his last delivery at eight fifteen, then sits alone in his truck "
+         "for half an hour with the radio on. Dead at midnight."),
+        ("Then there's Dylan Price. Twenty four, drove deliveries.", "That's four days after Martha.",
+         "Burger at Rosie's, last drop-off at eight fifteen, then half an hour sitting alone in his truck with "
+         "the radio going. Dead at midnight, same as her."),
+    ),
+    "carla": (
+        ("Carla Ruiz, forty one, ER nurse.", "That was last night.",
+         "Her night off. She cooks at home, and around eight thirty she's in the bath with the little radio on "
+         "the shelf. At eight fifty two she texts a friend, and I'm quoting, this song is so weird. "
+         "Dead at midnight."),
+        ("And then Carla Ruiz. Forty one, ER nurse.", "Last night.",
+         "It's her night off. Cooks at home, then around eight thirty takes a bath with the little radio going "
+         "on the shelf. Eight fifty two, she texts a friend: this song is so weird. Midnight, gone."),
+    ),
 }
+_WHEN_MARKERS = {"martha": "thirteen days", "dylan": "four days after", "carla": "last night"}
 _AGES = {"martha": "sixty eight", "dylan": "twenty four", "carla": "forty one"}
+COMMON_THREAD_QUESTIONS = ("So. What do these three have in common?", "Okay. Three people. What's the thread?")
+NEXT_VICTIM_LEADINS = ("Here's the next one.", "Okay, next one.")
+EMPTY_REPLY_LINES = ("Okay. Walk me through what you're seeing.", "Hm. Keep going, what else jumps out?")
+
+# Spoiler filter for Sam's own words before C1 (see keep_sentence).
+_SPOILER_RE = re.compile(
+    r"\b(radios?|songs?|music\w*|stations?|broadcast\w*|fm|dial|frequenc\w*|airwaves|tuned?|"
+    r"ninety[\s-]*one|91(\.4)?|listen\w*)\b", re.I)
+_LISTEN_RE = re.compile(r"\blisten\w*\b", re.I)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.?!])[\"')]?\s+")
 
 HINTS: dict[int, str] = {
     1: "What were they all doing between eight and nine?",
     2: "What would three strangers have in common at home at night? Something they were listening to?",
 }
 
-# Spoken by the server after Sam confirms the pattern; then the call ends (Act 2 will take over here).
-CLOSING_LINE = "Next stop is the station. Let's find out who's on the air at eight thirty."
+# Spoken after Sam's confirmation; then the call ends (Act 2 will take over here).
+CLOSING_LINES = (
+    "So, next stop's the station. Let's find out who's on the air at eight thirty.",
+    "Alright. We call that station next. I wanna know who's on the air at eight thirty.",
+)
 
 
 class Warmth(IntEnum):
@@ -97,6 +142,7 @@ class SpottedBy(str, Enum):
 @dataclass
 class CallState:
     call_sid: str
+    greeting: str = GREETINGS[0]  # the welcome greeting Twilio spoke (beat 1)
     act: int = 1
     stage: Stage = Stage.INTRO
     caller_name: str | None = None
@@ -140,14 +186,22 @@ def keyword_warmth(text: str) -> Warmth:
     return Warmth.COLD
 
 
-# Scripted end of Act 1 (server-owned, so it's always said right). CLOSING_LINE follows, then the call ends.
-CONFIRM_LINE = ("I checked Martha's kitchen dial, Dylan's dashboard and Carla's shelf radio. "
-                "All three were tuned to ninety one point four FM.")
-HANDOVER_LINE = "All right, here it is. All three had a radio on around eight thirty. Write that down."
+# Scripted end of Act 1 (server-owned, so it's always said right). A closing line follows, then the call ends.
+CONFIRM_LINES = (
+    "I already checked. Martha's kitchen dial, Dylan's dashboard, Carla's shelf radio. All three on ninety one "
+    "point four FM.",
+    "And look, I checked the radios. Martha's kitchen dial, Dylan's dashboard, Carla's shelf radio. Every one of "
+    "them tuned to ninety one point four FM.",
+)
+HANDOVER_LINES = (
+    "Okay, I'll just say it. All three had a radio on around eight thirty. Write that down.",
+    "Look, here's what's been bugging me. All three of them had a radio going around eight thirty.",
+)
 
 
 def credit_line(name: str | None) -> str:
-    return f"That's it{', ' + name if name else ''}. The radio. Good eye."
+    who = f", {name}" if name else ""
+    return random.choice((f"That's it{who}. The radio. Nice work.", f"Yeah. Yeah, that's it{who}. The radio."))
 
 
 def needs_solve_check(state: CallState, caller_text: str) -> bool:
@@ -161,11 +215,18 @@ def plan_turn(state: CallState, caller_text: str, solved: bool = False) -> TurnP
     lines: list[str] = []
 
     if state.stage is Stage.INTRO:
+        plan.max_words = 55
         lines.append(
-            "The caller is replying to your greeting. If they gave a name, greet them by it once; if not, don't ask "
-            "again. If they asked or said something else, respond to that first in one sentence. Then present "
-            "Martha (lead-in such as \"Here's the first one.\", and \"describe\": [\"martha\"]), unless they "
-            "asked to hear all three, then describe all three."
+            "Beat 2 of the opening. The caller is answering your greeting, probably with their name. Greet them by "
+            "name like a person would, with a touch of small talk (if they asked how you are or said nice to meet "
+            "you, answer that in a few words). If they didn't give a name, don't ask again. Then ease into the "
+            "case in your own words: you need fresh eyes; three murders in two weeks; different people, different "
+            "nights, but every one of them died at exactly midnight. End with a short lead-in to the first victim "
+            "(for example \"Let me walk you through them.\") and put \"martha\" in \"describe\". "
+            "Example of the feel: \"Good to meet you, Alex. Grab a coffee, because I need fresh eyes on something. "
+            "Three murders in two weeks. Different people, different nights, but every one of them died at exactly "
+            "midnight. Let me walk you through them.\" That's only the feel: use your own words (don't reuse "
+            "\"grab a coffee\" or \"fresh eyes\" every call) and the caller's real name, never Alex."
         )
     else:
         state.case_turns += 1
@@ -174,10 +235,10 @@ def plan_turn(state: CallState, caller_text: str, solved: bool = False) -> TurnP
         plan.can_solve = state.all_victims_told
         if solved and plan.can_solve:
             plan.final = True
-            plan.scripted = [credit_line(state.caller_name), CONFIRM_LINE]
+            plan.scripted = [credit_line(state.caller_name), random.choice(CONFIRM_LINES)]
         elif (state.hint_stage >= 2 and state.stuck >= STUCK_TURNS_FOR_HINT) or state.case_turns >= MAX_CASE_TURNS:
             plan.final = plan.handover = True
-            plan.scripted = [HANDOVER_LINE, CONFIRM_LINE]
+            plan.scripted = [random.choice(HANDOVER_LINES), random.choice(CONFIRM_LINES)]
         else:
             best = max(state.warmth, min(heard, Warmth.VERY_CLOSE))
             lines.append(f"The caller's best idea so far is {WARMTH_LABELS[best]}. Build on it; never just say \"wrong\".")
@@ -186,7 +247,7 @@ def plan_turn(state: CallState, caller_text: str, solved: bool = False) -> TurnP
                 if heard is Warmth.SOLVED:
                     lines.append(
                         "The caller noticed a radio, but they haven't heard every victim yet, so it isn't a pattern "
-                        "yet. Credit the instinct in a few words (\"Hold on to that radio.\"), don't confirm "
+                        "yet. Credit the instinct in a few words of your own (vary it; not always \"hold on to that\"), don't confirm "
                         "anything, and describe the next victim so they can check it against the others."
                     )
                 lines.append(
@@ -227,6 +288,31 @@ def plan_turn(state: CallState, caller_text: str, solved: bool = False) -> TurnP
     return plan
 
 
+def split_sentences(text: str) -> tuple[list[str], str]:
+    """Split streamed text into complete sentences and the unfinished rest."""
+    parts = _SENTENCE_SPLIT.split(text)
+    return [p for p in parts[:-1] if p.strip()], parts[-1]
+
+
+def keep_sentence(state: CallState, plan: TurnPlan, sentence: str) -> bool:
+    """Server-side spoiler filter for Sam's own words, before the caller has solved Act 1.
+
+    Drops a sentence that mentions the radio, music, a song, the station or similar (only hint 2 may say
+    "listening"), or that names a victim the caller hasn't heard described yet. Victim lines read by the
+    server don't pass through here.
+    """
+    if state.act_over:
+        return True
+    for match in _SPOILER_RE.finditer(sentence):
+        if not (plan.hint == 2 and _LISTEN_RE.fullmatch(match.group(0))):
+            return False
+    lowered = sentence.lower()
+    for key, full in VICTIMS.items():
+        if key not in state.victims_told and re.search(rf"\b{full.split()[0].lower()}\b", lowered):
+            return False
+    return True
+
+
 def recited_victims(text: str) -> set[str]:
     return {k for k, pattern in _TOLD_PATTERNS.items() if pattern.search(text)}
 
@@ -249,11 +335,21 @@ def victims_to_describe(state: CallState, report: TurnReport, sam_said: str, for
 
 
 def victim_line(key: str, is_last: bool, sam_said: str = "") -> str:
-    """The fixed line for a victim. Skips the who-part if Sam's lead-in already gave their name and age."""
-    who, evening = VICTIM_LINES[key]
-    already_introduced = _AGES[key] in sam_said.lower()
-    line = evening if already_introduced else f"{who} {evening}"
-    return line + (" So what do all three have in common?" if is_last else "")
+    """A fixed line for a victim, skipping the who/when parts Sam's own lead-in already covered."""
+    who, when, evening = random.choice(VICTIM_LINES[key])
+    said = sam_said.lower()
+    parts = [p for p, covered in ((who, _AGES[key] in said), (when, _WHEN_MARKERS[key] in said)) if not covered]
+    line = " ".join([*parts, evening])
+    return line + (" " + random.choice(COMMON_THREAD_QUESTIONS) if is_last else "")
+
+
+def needs_leadin(sam_said: str, key: str) -> bool:
+    """True if Sam's reply doesn't already lead in to this victim."""
+    said = sam_said.lower()
+    if _AGES[key] in said or VICTIMS[key].split()[0].lower() in " ".join(said.split()[-25:]):
+        return False
+    tail = " ".join(said.split()[-10:])
+    return not any(p in tail for p in ("here's", "next one", "first one", "walk you", "let me"))
 
 
 @dataclass

@@ -13,7 +13,7 @@ import logging
 import signal
 import sys
 
-from app.brain import GREETING, SamBrain
+from app.brain import SamBrain
 from app.config import settings
 from app.session import CallSession
 
@@ -33,7 +33,7 @@ async def main() -> None:
     loop = asyncio.get_running_loop()
 
     print(f"[model: {settings.claude_model}, effort: {settings.claude_effort}]\n")
-    print(f"SAM: {GREETING}\n")
+    print(f"SAM: {session.state.greeting}\n")
     while True:
         try:
             caller_text = (await asyncio.to_thread(input, "YOU: ")).strip()

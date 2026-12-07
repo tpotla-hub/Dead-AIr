@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 
 import anthropic  # noqa: E402
 
-from app.brain import GREETING, SamBrain  # noqa: E402
+from app.brain import SamBrain  # noqa: E402
 from app.config import settings  # noqa: E402
 from app.session import CallSession  # noqa: E402
 
@@ -95,8 +95,9 @@ async def run_caller(name: str, persona: str, brain: SamBrain, client: anthropic
                      model: str) -> Transcript:
     session = CallSession(f"SIM-{name}", brain)
     t = Transcript(persona=name)
-    t.lines.append(("SAM", GREETING))
-    convo: list[anthropic.types.MessageParam] = [{"role": "user", "content": GREETING}]
+    greeting = session.state.greeting
+    t.lines.append(("SAM", greeting))
+    convo: list[anthropic.types.MessageParam] = [{"role": "user", "content": greeting}]
     while t.turns < MAX_TURNS and not session.act_over:
         said = await caller_reply(client, model, persona, convo)
         convo.append({"role": "assistant", "content": said})

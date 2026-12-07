@@ -10,8 +10,11 @@ from xml.sax.saxutils import quoteattr
 
 from fastapi import FastAPI, Response, WebSocket, WebSocketDisconnect
 
-from app.brain import GREETING, SamBrain
+import random
+
+from app.brain import SamBrain
 from app.config import settings
+from app.game import GREETINGS
 from app.session import CallSession
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -38,17 +41,24 @@ async def health() -> dict[str, str]:
 
 @app.post("/voice")
 async def voice() -> Response:
-    """Twilio calls this when someone dials our number. The TwiML hands the call to Conversation Relay."""
+    """Twilio calls this when someone dials our number. The TwiML hands the call to Conversation Relay.
+
+    A random greeting variant is spoken by Twilio; its index goes back to us in the `setup` message
+    (`customParameters`, from the <Parameter> element) so Sam knows how the call opened.
+    """
+    greeting_index = random.randrange(len(GREETINGS))
     twiml = (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<Response><Connect>"
         f"<ConversationRelay url={quoteattr(settings.ws_url)}"
-        f" welcomeGreeting={quoteattr(GREETING)}"
+        f" welcomeGreeting={quoteattr(GREETINGS[greeting_index])}"
         ' welcomeGreetingInterruptible="any" interruptible="any"'
         f" ttsProvider={quoteattr(settings.tts_provider)}"
         f" voice={quoteattr(settings.sam_voice)}"
         f" hints={quoteattr(settings.stt_hints)}"
-        ' language="en-US" />'
+        ' language="en-US">'
+        f'<Parameter name="greeting" value="{greeting_index}" />'
+        "</ConversationRelay>"
         "</Connect></Response>"
     )
     return Response(content=twiml, media_type="text/xml")
@@ -93,7 +103,12 @@ async def relay(ws: WebSocket) -> None:
 
             if kind == "setup":
                 call_sid = msg.get("callSid", "unknown")
-                session = sessions.setdefault(call_sid, CallSession(call_sid, brain))
+                params = msg.get("customParameters") or {}
+                try:
+                    greeting = GREETINGS[int(params.get("greeting", 0))]
+                except (ValueError, IndexError):
+                    greeting = GREETINGS[0]
+                session = sessions.setdefault(call_sid, CallSession(call_sid, brain, greeting))
                 log.info("Call %s connected from %s", call_sid, msg.get("from"))
 
             elif kind == "prompt" and session is not None and not session.act_over:

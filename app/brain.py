@@ -18,7 +18,6 @@ from app.game import TurnReport
 log = logging.getLogger(__name__)
 
 PROMPTS = Path(__file__).parent / "prompts"
-GREETING = (PROMPTS / "sam_greeting.txt").read_text().strip()
 _ACT1_TEMPLATE = (PROMPTS / "sam_act1.md").read_text()
 
 FALLBACK_LINE = "Line's crackling, rookie. Say that again?"
@@ -27,8 +26,8 @@ _UNSPEAKABLE = str.maketrans("", "", "*_#`")
 _SENTENCE_END = re.compile(r"[.?!][\"')]?(?=\s|$)")
 
 
-def system_prompt(director_note: str) -> str:
-    return _ACT1_TEMPLATE.format(greeting=GREETING, director_note=director_note)
+def system_prompt(director_note: str, greeting: str) -> str:
+    return _ACT1_TEMPLATE.format(greeting=greeting, director_note=director_note)
 
 
 def parse_state_tag(tag: dict[str, object]) -> TurnReport:
@@ -83,11 +82,13 @@ class SamBrain:
         return answer.startswith("yes")
 
     async def stream_reply(
-        self, history: list[MessageParam], director_note: str, result: TurnResult, max_words: int | None = None
+        self, history: list[MessageParam], director_note: str, result: TurnResult, max_words: int | None = None,
+        *, greeting: str,
     ) -> AsyncIterator[str]:
         """Yield speakable text tokens. Fills `result` as it goes, so a cancelled caller still sees what was said.
 
-        Everything from the first "<" onward is held back: that is the <state> tag, never spoken.
+        Everything from the first "<" or the first line break after some speech is held back: that's the
+        <state> tag (or the model's notes), never spoken.
         If `max_words` is set, the reply is cut at the first sentence end past about 1.2x that many words
         (the tag is then lost and the game falls back to its own checks).
         """
@@ -99,7 +100,7 @@ class SamBrain:
                 model=self._settings.claude_model,
                 max_tokens=self._settings.claude_max_tokens,
                 output_config={"effort": self._settings.claude_effort},
-                system=system_prompt(director_note),
+                system=system_prompt(director_note, greeting),
                 messages=history,
             ) as stream:
                 async for text in stream.text_stream:
@@ -110,7 +111,12 @@ class SamBrain:
                         speak, _, rest = text.partition("<")
                         holding, tail = True, "<" + rest
                         text = speak
-                    text = text.translate(_UNSPEAKABLE).replace("\n", " ")
+                    if "\n" in text and (result.spoken + text.split("\n")[0]).strip():
+                        # Sam speaks in one paragraph; anything after a line break is notes or the tag, never spoken.
+                        speak, _, rest = text.partition("\n")
+                        holding, tail = True, rest + tail
+                        text = speak
+                    text = text.translate(_UNSPEAKABLE)
                     cut = False
                     if hard_limit and not holding and len((result.spoken + text).split()) >= hard_limit:
                         end = _SENTENCE_END.search(text)
